@@ -112,6 +112,12 @@ function tally(list, keyFn) {
 // fieldsPresent records which logical columns each source actually had, so an
 // untracked step drops off the ladder instead of reading as permanently 0%.
 var PRESENT = DATA.fieldsPresent || {};
+// LMS dates live in their own file (lms_data.js). Without that file the step is
+// simply not tracked, so nobody is shown as late for data we do not have.
+if (window.LMS_SETUP) {
+  Object.keys(PRESENT).forEach(function (k) { if (PRESENT[k].indexOf('lmsSetup') === -1) PRESENT[k].push('lmsSetup'); });
+  (DATA.hires || []).forEach(function (x) { x.lmsSetup = window.LMS_SETUP[x.name + '|' + x.startDate] || ''; });
+}
 // Per SOURCE, not unioned: the archive workbook carries a welcome-call column
 // and the main tracker currently does not. Unioning them would flag every
 // tracker hire as "welcome call not sent" for a column that never existed.
@@ -127,6 +133,7 @@ function stepsFor(hire) {
 }
 
 var STEPS = [
+  { key: 'lmsSetup',         label: 'LMS setup',     icon: '▤' },
   { key: 'managerEmailSent', label: 'Manager notified', icon: '✉' },
   { key: 'welcomeCallSent',  label: 'Welcome call',  icon: '☎' },
   { key: 'slack',            label: 'Team channel',  icon: '#' },
@@ -229,6 +236,10 @@ var ATTENTION_RULES = ([
     hint: 'Employee has already started but system access has not been activated.',
     field: 'oktaActivated',
     test: function (x) { return hasStarted(x) && !x.oktaActivated; } },
+  { id: 'lms',      sev: 'warning',  icon: '▤', title: 'LMS not set up',
+    hint: 'No learning account yet, so training cannot start.',
+    field: 'lmsSetup',
+    test: function (x) { return !x.lmsSetup; } },
   { id: 'personal', sev: 'critical', icon: '✎', title: 'Personal email missing',
     hint: 'Pre-start communications cannot reach this employee.',
     field: 'personalEmail',
@@ -273,10 +284,11 @@ var state = {
   month: null,            // 'YYYY-MM', or null for "all months"
   cohort: null,           // selected cohort/off-cycle date
   cohortKind: 'main',
-  layout: 'calendar',     // cohort page layout: 'calendar' (the default) or 'list'
+  layout: 'batches',      // cohort page: 'batches' (current and upcoming, the default), 'list' or 'calendar'
+  batch: null,            // batch opened there
   calDay: null,           // selected day in the calendar
   calKind: '',            // calendar colour chip: '', 'main' or 'offcycle'
-  calPerson: null,        // person opened in the side panel; null = the first, '' = none
+  calPerson: null,        // person opened in the side panel; null = nobody
   query: '',              // global search
   cohortQuery: '',        // search inside a cohort
   role: null,             // role chip inside a cohort
@@ -295,13 +307,20 @@ var state = {
   planMgr: '',
   planStatus: '',
   roi: { hires: 70, before: 10, after: 4, cost: 40 },
-  mgrSort: 'hires',
-  mgrSortDir: 'desc',
-  mgrQuery: '',
-  fnTableSort: 'count',      // sort state for the "Employees by team / function" table
-  fnTableSortDir: 'desc',
-  regTableSort: 'count',     // sort state for the "Employees by region" table
-  regTableSortDir: 'desc',
+  exTab: 'manager',       // Analytics "Find people": how people are grouped, the search, the open group
+  exQuery: '',
+  exOpen: null,
+  exSort: 'count',
+  exPeople: {},           // people opened in that panel; several can be open at once
+  all: {},                // lists the visitor asked to see in full, by list name
+  planQuery: '',
+  ftQuery: '',
+  tbStage: '',            // Team and Bench: stage shown, bench reason, search and open duties
+  tbReason: '',
+  tbQuery: '',
+  tbDuties: {},
+  tbSupport: null,        // person open in the support check
+  filtersOpen: false,
   filters: { kind: '', cohort: '', status: '', region: '', fn: '', dept: '', manager: '', recruiter: '', hrbp: '' }
 };
 
@@ -468,7 +487,8 @@ function columnChart(counts, labelFn, emphasiseKey) {
     // and the rest share the primary. The emphasised bar is also named in the
     // caption, so the highlight is never the only thing saying which it is.
     var isNow = emphasiseKey && k === emphasiseKey;
-    var bar = h('div', { class: 'col-bar' + (isNow ? ' now' : ''),
+    var when = !emphasiseKey ? '' : isNow ? ' now' : k < emphasiseKey ? ' past' : ' next';
+    var bar = h('div', { class: 'col-bar' + when,
                          style: 'height:' + Math.max(2, Math.round(counts[k] / max * 130)) + 'px' });
     var item = h('div', { class: 'col-item' + (isNow ? ' now' : ''), tabindex: '0' }, [
       h('div', { class: 'col-num', text: String(counts[k]) }),
@@ -478,7 +498,9 @@ function columnChart(counts, labelFn, emphasiseKey) {
     attachTip(item, counts[k] + ' ' + (counts[k] === 1 ? 'employee' : 'employees'), labelFn ? labelFn(k) : k);
     chart.appendChild(item);
   });
-  return h('div', {}, [chart, h('div', { class: 'chart-base' })]);
+  return h('div', {}, [emphasiseKey ? h('div', { class: 'col-key' }, [['past', 'Joined'], ['now', 'This month'], ['next', 'Coming up']].map(function (x) {
+    return h('span', {}, [h('i', { class: 'col-bar ' + x[0], 'aria-hidden': 'true' }), x[1]]);
+  })) : null, chart, h('div', { class: 'chart-base' })]);
 }
 
 /* ----------------------------------------- Analytics-page KPI-row pictograms
@@ -552,7 +574,7 @@ function ring(pct, size) {
   }, [
     svgEl('circle', { cx: mid, cy: mid, r: r, fill: 'none', stroke: 'var(--hairline)', 'stroke-width': stroke }),
     svgEl('circle', {
-      cx: mid, cy: mid, r: r, fill: 'none', stroke: 'var(--accent)', 'stroke-width': stroke,
+      cx: mid, cy: mid, r: r, fill: 'none', stroke: 'var(--c, var(--accent))', 'stroke-width': stroke,
       'stroke-linecap': 'round', 'stroke-dasharray': c, 'stroke-dashoffset': c * (1 - frac)
     })
   ]);
@@ -593,12 +615,14 @@ var PAGES = [
   { id: 'analytics', label: 'Analytics',         icon: '📊' },
   { id: 'sessions',  label: 'Mandatory Sessions', icon: '🗓' },
   { id: 'manager',   label: 'First 90 Days',      icon: '🎯' },
-  { id: 'fast-track', label: 'Fast-Track Programme', icon: '🚀' }
+  { id: 'fast-track', label: 'Fast-Track Programme', icon: '🚀' },
+  { id: 'team', label: 'Team and Bench', icon: '📞' }
 ];
 function navCount(id) {
   if (id === 'cohorts')   return HIRES.length;
   if (id === 'sessions')  return (DATA.sessions || []).length;
   if (id === 'manager')   return planPeople().length;
+  if (id === 'team')      return TEAM.length;
   if (id === 'fast-track') return HIRES.filter(function (x) { return x.pilot; }).length;
   return null;
 }
@@ -694,8 +718,15 @@ function filterRow(scope) {
   var opts = function (fn, fallback) {
     return uniq(HIRES.map(function (x) { return fn(x) || fallback; }).filter(Boolean)).sort();
   };
+  var on = activeFilterCount(), open = state.filtersOpen;
+  var button = h('button', { type: 'button', id: 'filters-btn', class: 'chip-btn' + (on ? ' on' : ''), 'aria-expanded': String(open),
+    text: (open ? 'Hide filters' : 'Filters') + (on ? ' (' + on + ')' : ''),
+    onclick: function () { state.filtersOpen = !open; render(); } });
+  var clearBtn = on ? h('button', { type: 'button', class: 'clear', text: 'Clear ' + plural(on, 'filter'),
+    onclick: function () { Object.keys(f).forEach(function (k) { f[k] = ''; }); render(); } }) : null;
+  if (!open) return h('div', { class: 'filters shut' }, [button, h('span', { class: 'count', text: scope }), clearBtn]);
   var row = h('div', { class: 'filters' }, [
-    h('span', { class: 'fl', text: 'Filter' }),
+    button,
     h('select', {
       'aria-label': 'Cohort type',
       onchange: function (e) { state.filters.kind = e.target.value; render(); }
@@ -731,19 +762,20 @@ function filterRow(scope) {
     sel('recruiter', 'Recruiter', opts(function (x) { return x.recruiter; }, 'Not listed')),
     sel('hrbp',      'HRBP',      opts(function (x) { return x.hrbp; }, 'Not assigned'), 'All HRBPs'),
     h('span', { class: 'count', text: scope }),
-    activeFilterCount() ? h('button', {
-      class: 'clear', text: 'Clear ' + activeFilterCount() + ' filter' + (activeFilterCount() === 1 ? '' : 's'),
-      onclick: function () {
-        Object.keys(state.filters).forEach(function (k) { state.filters[k] = ''; });
-        render();
-      }
-    }) : null
+    clearBtn
   ]);
   return row;
 }
 
+var KPI_HUE = {
+  'New employees': 'sky', 'Main cohorts': 'blue', 'Off-cycle employees': 'orange', 'Employees in cohort': 'sky', 'Onboarding steps complete': 'green', 'International employees': 'violet',
+  'Sessions scheduled': 'sky', 'Upcoming': 'amber', 'Delivered': 'green', 'Attendance rate': 'teal', 'Need to attend': 'blue', 'Attended': 'green', 'Registered': 'green',
+  'Members': 'sky', 'Joined': 'green', 'Tracks': 'violet',
+  'People in their first 90 days': 'sky', 'Goals agreed': 'violet', 'Check-ins done': 'teal', 'Goals fully met': 'green'
+};
 function kpi(value, label, detail, cls) {
-  return h('div', { class: 'kpi' + (cls ? ' ' + cls : '') }, [
+  var hue = cls === 'attention' ? 'red' : KPI_HUE[label];
+  return h('div', { class: 'kpi' + (cls ? ' ' + cls : '') + (hue ? ' hue-' + hue : '') }, [
     h('div', { class: 'v mono-n', text: String(value) }),
     h('div', { class: 'l', text: label }),
     detail ? h('div', { class: 'd', text: detail }) : null
@@ -755,8 +787,8 @@ function kpi(value, label, detail, cls) {
 // kpi() above so every other KPI row in the app (cohorts, sessions, session
 // detail, pilot) renders exactly as it did before this change. `body` is
 // either statIconBody(...) or ring(...) — see the icon/ring builders above.
-function statTile(label, body, caption) {
-  return h('div', { class: 'stat-tile' }, [
+function statTile(label, body, caption, hue) {
+  return h('div', { class: 'stat-tile hue-' + hue }, [
     h('div', { class: 'stat-l', text: label }),
     body,
     caption ? h('div', { class: 'stat-c', text: caption }) : null
@@ -926,7 +958,7 @@ function layoutToggle() {
       }
     });
   }
-  return h('div', { class: 'seg', role: 'group', 'aria-label': 'Choose a view' }, [b('list', 'List'), b('calendar', 'Calendar')]);
+  return h('div', { class: 'seg', role: 'group', 'aria-label': 'Choose a view' }, state.page === 'cohorts' ? [b('batches', 'Batches'), b('list', 'List'), b('calendar', 'Calendar')] : [b('list', 'List'), b('calendar', 'Calendar')]);
 }
 function calendarBar() {
   var C = calendar();
@@ -943,7 +975,7 @@ function calendarBar() {
     arrow(-1, 'cal-prev', 'Previous month', '‹'),
     arrow(1, 'cal-next', 'Next month', '›'),
     h('button', { type: 'button', class: 'chip-btn', id: 'cal-today', text: 'Today',
-      onclick: function () { state[C.month] = ym(TODAY); state[C.day] = TODAY; render(); } }),
+      onclick: function () { state[C.month] = ym(TODAY); state[C.day] = TODAY; state.calPerson = null; render(); } }),
     h('div', { class: 'mo-spacer' }),
     layoutToggle()
   ]);
@@ -956,7 +988,8 @@ function eventTitle(e) {
 }
 function renderCalendar(view, everything) {
   var C = calendar();
-  var events = everything.filter(function (e) { return !state[C.kind] || e.kind === state[C.kind]; });
+  var events = everything.filter(function (e) { return !state[C.kind] || e.kind === state[C.kind]; })
+    .sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
   var month = events.filter(function (e) { return ym(e.date) === state[C.month]; });
   var on = function (iso) { return events.filter(function (e) { return e.date === iso; }); };
 
@@ -1001,6 +1034,68 @@ function renderCalendar(view, everything) {
 
   view.appendChild(h('div', { class: 'cal-wrap' }, [grid, calendarPanel(state[C.day] ? on(state[C.day]) : [], events)]));
 }
+// Cohorts opens on this: the batches running now and the ones coming up, as small
+// blocks. Batches that already finished are grey and stay hidden until asked for.
+function batchState(e) { return e.date > TODAY ? 'upcoming' : TODAY <= addDays(e.date, 13) ? 'active' : 'joined'; }
+// At most two blocks a month: the main batch, and one block that groups the off-cycle
+// dates. Nobody is left out; each person in a grouped block shows their own date.
+function joinEvents(list) {
+  if (list.length === 1) return list[0];
+  var dates = list.map(function (e) { return e.date; });
+  return { kind: list[0].kind, dates: dates, date: dates.filter(function (x) { return x >= TODAY; })[0] || dates[dates.length - 1],
+           hires: list.reduce(function (a, e) { return a.concat(e.hires); }, []) };
+}
+function twoAMonth(events) {
+  var months = {}, out = [];
+  events.forEach(function (e) { (months[ym(e.date)] = months[ym(e.date)] || []).push(e); });
+  Object.keys(months).sort().forEach(function (m) {
+    var off = months[m].filter(function (e) { return e.kind === 'offcycle'; });
+    var main = months[m].filter(function (e) { return e.kind !== 'offcycle'; }), room = off.length ? 1 : 2;
+    if (main.length > room) main = main.slice(0, room - 1).concat([joinEvents(main.slice(room - 1))]);
+    out = out.concat(main, off.length ? [joinEvents(off)] : []);
+  });
+  return out.sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
+}
+function batchKey(e) { return e.date + '-' + e.kind; }
+function renderBatches(view, scoped, todo) {
+  var all = twoAMonth(calendarJoins(scoped).slice().sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; }));
+  var now = all.filter(function (e) { return batchState(e) !== 'joined'; });
+  var past = all.filter(function (e) { return batchState(e) === 'joined'; }).reverse();
+  var sel = all.filter(function (e) { return batchKey(e) === state.batch; })[0] ||
+    now.filter(function (e) { return batchState(e) === 'active' && e.kind === 'main'; })[0] || now[0];
+  function people(st) { return scoped.filter(function (x) { return opDate(x) && batchState({ date: opDate(x) }) === st; }).length; }
+  function block(e) {
+    var st = batchState(e), on = e === sel;
+    return h('button', { type: 'button', id: 'bt-' + batchKey(e), class: 'bt ' + st + (e.kind === 'offcycle' ? ' off' : '') + (on ? ' on' : ''), 'aria-pressed': String(on),
+      onclick: function () { state.batch = batchKey(e); state.calPerson = null; render(); } }, [
+      h('span', { class: 'bt-d' }, [h('b', { text: String(+e.date.slice(8)) }), h('small', { text: MONTHS_SHORT[+e.date.slice(5, 7) - 1] })]),
+      h('span', { class: 'bt-t' }, [h('b', { text: plural(e.hires.length, 'person', 'people') }), st === 'upcoming' ? null : h('small', { text: st === 'active' ? 'Active now' : 'Joined' }),
+        e.kind === 'offcycle' || e.dates ? h('em', { text: (e.kind === 'offcycle' ? 'Off-cycle' : 'Main') + (e.dates ? ', ' + e.dates.length + ' dates' : '') }) : null])
+    ]);
+  }
+  view.appendChild(h('div', { class: 'bt-head' }, [
+    h('h3', { text: 'Batches' }),
+    h('p', {}, [h('span', { class: 'a', text: people('active') + ' active' }), h('span', { class: 'u', text: people('upcoming') + ' joining next' }), h('span', { class: 't', text: todo + ' to do' })]),
+    layoutToggle(), filterRow('')
+  ]));
+  view.appendChild(h('div', { class: 'bts', role: 'group', 'aria-label': 'Batches' }, now.map(block).concat(past.length ? [
+    h('button', { type: 'button', id: 'bt-past', class: 'bt more', 'aria-expanded': String(!!state.all.past), text: state.all.past ? 'Hide joined' : 'Show ' + past.length + ' joined',
+      onclick: function () { state.all.past = !state.all.past; render(); } })] : [])));
+  if (state.all.past && past.length) view.appendChild(h('div', { class: 'bts old', role: 'group', 'aria-label': 'Batches that already joined' }, past.map(block)));
+  if (!sel) { view.appendChild(h('div', { class: 'empty', text: 'No batch in this selection.' })); return; }
+
+  var pct = groupReadiness(sel.hires), st = batchState(sel), n = sel.hires.length;
+  view.appendChild(h('section', { class: 'card bt-box cal-card', 'aria-label': 'Selected batch' }, [
+    h('div', { class: 'bt-line' }, [
+      h('h4', { text: sel.dates ? sel.dates.map(fmtDay).join(', ') : fmtShort(sel.date) }),
+      h('span', { text: plural(n, 'person', 'people') + (sel.dates ? (sel.kind === 'offcycle' ? ', off-cycle' : '') : st === 'upcoming' ? ' joining' : ' joined') + (!sel.dates && sel.kind === 'offcycle' && sel.hires[0].cohortDate ? '. Training with the ' + fmtDay(sel.hires[0].cohortDate) + ' batch' : '') }),
+      h('div', { class: 'meter' }, [h('div', { class: 'meter-track' }, [h('div', { class: 'meter-fill' + (pct === 100 ? ' done' : pct < 34 ? ' low' : ''), style: 'width:' + pct + '%' })]), h('span', { class: 'meter-val', text: pct + '% ready' })]),
+      sel.dates ? null : h('button', { type: 'button', class: 'chip-btn', id: 'bt-open', text: 'Full details',
+        onclick: function () { state.cohort = sel.date; state.cohortKind = sel.kind; state.cohortQuery = ''; state.role = null; go('cohorts', { reset: false }); } })
+    ]),
+    dayPeople(sel.hires, !!sel.dates)
+  ]));
+}
 function calendarPanel(today, events) {
   var C = calendar();
   var kids = [];
@@ -1028,32 +1123,110 @@ function calendarPanel(today, events) {
 function byName(list) { return list.slice().sort(function (a, b) { return a.name.localeCompare(b.name); }); }
 function dayGap(iso) { return Math.round((d(iso) - d(TODAY)) / 864e5); }
 // One person in the side panel: a row that opens to the details people ask for most.
-function personRow(x, open) {
-  var flags = hireFlags(x), gap = dayGap(opDate(x)), id = 'who-' + slugId(x.id);
+function personDetails(x) {
+  var flags = hireFlags(x), gap = dayGap(opDate(x));
   function row(k, v, cls) { return h('div', { class: cls || '' }, [h('dt', { text: k }), h('dd', { text: v })]); }
+  return h('dl', {}, [
+    row('Status', gap > 0 ? 'Joins in ' + plural(gap, 'day') : gap === 0 ? 'Joins today' : 'Joined ' + fmtDay(opDate(x)), gap > 0 ? '' : 'good'),
+    row('Recruiter', x.recruiter || 'Not listed'),
+    row('Hiring manager', x.managerName || 'Not listed'),
+    row('Manager told', x.managerEmailSent ? 'Yes' : 'Not yet', x.managerEmailSent ? 'good' : 'todo'),
+    row('HRBP', x.hrbp || 'Not assigned'),
+    row('IT setup', x.oktaActivated ? 'Ready' : hasStarted(x) ? 'Late: not set up' : 'Not due yet', x.oktaActivated ? 'good' : hasStarted(x) ? 'bad' : ''),
+    trackedFor('lmsSetup', x.source) ? row('LMS setup', x.lmsSetup ? 'Done ' + fmtDay(x.lmsSetup) : 'Not done', x.lmsSetup ? 'good' : 'todo') : null,
+    row('Laptop', x.deviceShipDate ? (x.deviceShipDate.slice(0, 10) <= TODAY ? 'Shipped ' : 'Ships ') + fmtDay(x.deviceShipDate) : 'Not shipped yet', x.deviceShipDate ? 'good' : 'todo'),
+    row('Welcome kit', x.kitOrdered ? 'Ordered' : 'Not ordered', x.kitOrdered ? 'good' : 'todo'),
+    row('Team', x.fn || 'Not specified'),
+    row('Location', x.location || 'Missing', 'wide'),
+    row('Personal email', x.personalEmail || 'Missing', x.personalEmail ? 'wide' : 'wide bad'),
+    row('Work email', x.workEmail || 'Not created yet', x.workEmail ? 'wide' : 'wide todo'),
+    flags.length ? h('div', { class: 'need' }, [h('dt', { text: 'Needs attention' }),
+      h('dd', {}, [h('ul', {}, flags.map(function (f) { return h('li', { text: f.title }); }))])]) : null,
+    opDate(x) >= addDays(TODAY, -97) && opDate(x) <= addDays(TODAY, 30) ? h('div', { class: 'to90' }, [h('button', { type: 'button', class: 'chip-btn', text: 'Open first 90 days plan', onclick: function () { openPlan(x.id); } })]) : null
+  ]);
+}
+// Day panel: names run down two or three columns, all closed. Clicking a name opens
+// one wide details box under the names, so the names never move.
+var STEP_WORDS = {
+  lmsSetup:         ['LMS setup', 'Done', 'Not done'],
+  managerEmailSent: ['Manager told', 'Done', 'Not told yet'],
+  welcomeCallSent:  ['Welcome call', 'Sent', 'Not sent'],
+  slack:            ['Team channel', 'Added', 'Not added'],
+  googleGroupDone:  ['Google Group', 'Created', 'Not created'],
+  kitOrdered:       ['Welcome kit', 'Ordered', 'Not ordered'],
+  deviceShipDate:   ['Laptop', 'Shipped', 'Not shipped']
+};
+function stepNote(x, key) {
+  var w = STEP_WORDS[key], v = x[key];
+  if (!v) return w[2];
+  if (key === 'deviceShipDate' && v.slice(0, 10) > TODAY) return 'Ships ' + fmtDay(v);
+  return w[1] + (key === 'lmsSetup' || key === 'deviceShipDate' ? ' ' + fmtDay(v) : '');
+}
+// Problems that are not already one of the setup steps shown as tiles.
+function otherFlags(x) {
+  return hireFlags(x).filter(function (f) { return !STEPS.some(function (s) { return s.key === f.field; }); });
+}
+function dayDetail(x) {
+  var gap = dayGap(opDate(x)), r = readiness(x), other = otherFlags(x);
+  function fact(k, v, cls) { return h('div', { class: cls || '' }, [h('dt', { text: k }), h('dd', { text: v })]); }
+  return h('div', { class: 'day-detail', id: 'day-detail', role: 'region', 'aria-label': 'Details for ' + x.name }, [
+    h('div', { class: 'dd-top' }, [
+      h('span', { class: 'avatar', 'aria-hidden': 'true', text: initials(x) }),
+      h('div', {}, [h('b', { class: 'dn', text: x.name }), h('small', { text: (x.jobTitle || 'Role not recorded') + ' · ' + (gap > 0 ? 'Joins in ' + plural(gap, 'day') : gap === 0 ? 'Joins today' : 'Joined ' + fmtDay(opDate(x))) })]),
+      h('button', { type: 'button', id: 'dd-close', class: 'dd-x', 'aria-label': 'Close details for ' + x.name, text: '✕', onclick: function () {
+        state.calPerson = null; render();
+        var back = document.getElementById('who-' + slugId(x.id)); if (back) back.focus();
+      } })
+    ]),
+    h('div', { class: 'dd-h' }, [h('h6', { text: 'Setup' }), h('span', { text: r.done + ' of ' + r.total + ' done' })]),
+    h('ul', { class: 'dd-steps' }, stepsFor(x).map(function (s) {
+      var ok = stepDone(x, s.key);
+      return h('li', { class: ok ? 'ok' : '' }, [h('i', { 'aria-hidden': 'true', text: ok ? '✓' : '' }),
+        h('span', {}, [h('b', { text: STEP_WORDS[s.key][0] }), h('small', { text: stepNote(x, s.key) })])]);
+    })),
+    other.length ? h('p', { class: 'dd-alert' }, [h('b', { text: 'Needs attention: ' }), other.map(function (f) { return f.title; }).join(', ')]) : null,
+    h('div', { class: 'dd-h' }, [h('h6', { text: 'People and place' })]),
+    h('dl', {}, [
+      fact('Hiring manager', x.managerName || 'Not listed'), fact('HRBP', x.hrbp || 'Not assigned'), fact('Recruiter', x.recruiter || 'Not listed'), fact('Team', x.fn || 'Not specified'),
+      fact('Location', x.location || 'Missing', 'wide'), fact('Personal email', x.personalEmail || 'Missing', x.personalEmail ? 'wide' : 'wide bad'), fact('Work email', x.workEmail || 'Not created yet', 'wide'),
+      fact('System access', x.oktaActivated ? 'Ready ' + fmtDay(x.oktaActivated) : hasStarted(x) ? 'Late' : 'Opens on day 1')
+    ]),
+    opDate(x) >= addDays(TODAY, -97) && opDate(x) <= addDays(TODAY, 30) ? h('button', { type: 'button', id: 'dd-plan', class: 'chip-btn', text: 'Open first 90 days plan', onclick: function () { openPlan(x.id); } }) : null
+  ]);
+}
+function dayPeople(list, showDate) {
+  var rows = byName(list), wide = window.innerWidth > 640 && state.layout !== 'calendar', n = wide ? 3 : 2;
+  if (wide && window.innerWidth >= 1200 && rows.length === 4) n = 4;
+  if (rows.length > n) n = Math.ceil(rows.length / Math.ceil(rows.length / n));
+  var who = rows.filter(function (x) { return x.id === state.calPerson; })[0];
+  return h('div', { class: 'day-people' }, [
+    h('ul', { class: 'day-names', style: 'grid-template-columns:repeat(' + n + ',minmax(0,1fr));grid-template-rows:repeat(' + Math.ceil(rows.length / n) + ',auto)' }, rows.map(function (x) {
+      var open = who === x, rd = readiness(x), late = otherFlags(x).length;
+      return h('li', {}, [h('button', { type: 'button', id: 'who-' + slugId(x.id), class: open ? 'on' : '', 'aria-expanded': String(open),
+        onclick: function () {
+          state.calPerson = open ? null : x.id; render();
+          var box = document.getElementById('day-detail');
+          if (box) box.scrollIntoView({ block: 'nearest' });
+        } }, [
+        h('span', { class: 'avatar', 'aria-hidden': 'true', text: initials(x) }),
+        h('span', { class: 'nm' }, [h('b', { text: x.name }), h('small', { text: (x.jobTitle || 'Role not recorded') + (showDate ? ' · ' + fmtDay(opDate(x)) : '') }),
+          h('span', { class: 'dots', 'aria-hidden': 'true' }, stepsFor(x).map(function (s) { return h('i', { class: stepDone(x, s.key) ? 'on' : '' }); })),
+          h('em', { class: late ? 'bad' : rd.done === rd.total ? 'good' : '', text: late ? '! Needs attention' : rd.done === rd.total ? '✓ All set' : rd.done + ' of ' + rd.total + ' done' })])
+      ])]);
+    })),
+    who ? dayDetail(who) : null
+  ]);
+}
+function personRow(x, open, onToggle) {
+  var flags = hireFlags(x), id = 'who-' + slugId(x.id);
   return h('li', { class: open ? 'open' : '' }, [
     h('button', { type: 'button', id: id, 'aria-expanded': open ? 'true' : 'false',
-      onclick: function () { state.calPerson = open ? '' : x.id; render(); } }, [
+      onclick: onToggle || function () { state.calPerson = open ? '' : x.id; render(); } }, [
       h('span', { class: 'avatar', 'aria-hidden': 'true', text: initials(x) }),
       h('span', { class: 'nm' }, [h('b', { text: x.name }), h('small', { text: x.jobTitle || 'Role not recorded' })]),
       flags.length ? h('span', { class: 'fl', text: plural(flags.length, 'flag') }) : h('span', { class: 'ok', text: 'On track' })
     ]),
-    open ? h('dl', {}, [
-      row('Status', gap > 0 ? 'Joins in ' + plural(gap, 'day') : gap === 0 ? 'Joins today' : 'Joined ' + fmtDay(opDate(x)), gap > 0 ? '' : 'good'),
-      row('Recruiter', x.recruiter || 'Not listed'),
-      row('Hiring manager', x.managerName || 'Not listed'),
-      row('Manager told', x.managerEmailSent ? 'Yes' : 'Not yet', x.managerEmailSent ? 'good' : 'todo'),
-      row('HRBP', x.hrbp || 'Not assigned'),
-      row('IT setup', x.oktaActivated ? 'Ready' : hasStarted(x) ? 'Late: not set up' : 'Not due yet', x.oktaActivated ? 'good' : hasStarted(x) ? 'bad' : ''),
-      row('Laptop', x.deviceShipDate ? (x.deviceShipDate.slice(0, 10) <= TODAY ? 'Shipped ' : 'Ships ') + fmtDay(x.deviceShipDate) : 'Not shipped yet', x.deviceShipDate ? 'good' : 'todo'),
-      row('Welcome kit', x.kitOrdered ? 'Ordered' : 'Not ordered', x.kitOrdered ? 'good' : 'todo'),
-      row('Team', x.fn || 'Not specified'),
-      row('Location', x.location || 'Missing'),
-      row('Work email', x.workEmail || 'Not created yet', x.workEmail ? '' : 'todo'),
-      flags.length ? h('div', { class: 'need' }, [h('dt', { text: 'Needs attention' }),
-        h('dd', {}, [h('ul', {}, flags.map(function (f) { return h('li', { text: f.title }); }))])]) : null,
-      opDate(x) >= addDays(TODAY, -97) && opDate(x) <= addDays(TODAY, 30) ? h('div', { class: 'to90' }, [h('button', { type: 'button', class: 'chip-btn', text: 'Open first 90 days plan', onclick: function () { openPlan(x.id); } })]) : null
-    ]) : null
+    open ? personDetails(x) : null
   ]);
 }
 function slugId(v) { return String(v).replace(/[^a-z0-9]+/gi, '-'); }
@@ -1062,17 +1235,17 @@ function cohortPanel(e) {
   var flagged = e.hires.filter(function (x) { return hireFlags(x).length; }).length;
   return h('div', { class: 'cal-card' }, [
     h('div', { class: 'top k-' + e.kind }, [h('b', { text: String(e.hires.length) }),
-      h('span', { text: (e.hires.length === 1 ? 'employee' : 'employees') + (e.date < TODAY ? ' joined' : ' joining') })]),
+      h('span', { text: (e.hires.length === 1 ? 'employee' : 'employees') + (e.date < TODAY ? ' joined' : ' joining') }),
+      state.page === 'cohorts' ? statusBadge(e.kind === 'offcycle' ? 'offcycle' : cohortStatus(e.date, NEXT_COHORT)) : null]),
     h('div', { class: 'in' }, [
-      h('div', { class: 'ti' }, [eventTitle(e), statusBadge(e.kind === 'offcycle' ? 'offcycle' : cohortStatus(e.date, NEXT_COHORT))]),
+      state.page === 'cohorts' ? null : h('div', { class: 'ti' }, [eventTitle(e), statusBadge(e.kind === 'offcycle' ? 'offcycle' : cohortStatus(e.date, NEXT_COHORT))]),
       e.kind === 'offcycle' && e.hires[0].cohortDate
         ? h('p', { text: 'Joins the ' + fmtDay(e.hires[0].cohortDate) + ' cohort for training.' }) : null,
       h('div', { class: 'meter' }, [
         h('div', { class: 'meter-track' }, [h('div', { class: 'meter-fill' + (pct === 100 ? ' done' : pct < 34 ? ' low' : ''), style: 'width:' + pct + '%' })]),
         h('span', { class: 'meter-val', text: pct + '% ready' })]),
       state.page === 'cohorts'
-        ? h('ul', { class: 'who' }, byName(e.hires).map(function (x, i) {
-            return personRow(x, state.calPerson === null ? i === 0 : state.calPerson === x.id); }))
+        ? dayPeople(e.hires)
         : h('ul', {}, byName(e.hires).slice(0, 4).map(function (x) {
             return h('li', {}, [h('b', { text: x.name }), h('span', { text: x.jobTitle || x.fn || '' })]); })),
       state.page !== 'cohorts' && e.hires.length > 4 ? h('p', { text: '+' + (e.hires.length - 4) + ' more' }) : null,
@@ -1182,28 +1355,32 @@ function renderCohortLists(view, mains, offs) {
 function renderCohortsPage(view) {
   if (state.month === null && (!ALL_MONTHS.length || state.layout === 'calendar')) state.month = currentMonthKey();
   var scoped = applyFilters(HIRES);
-  var monthHires = state.month === null ? scoped : hiresInMonth(state.month, scoped);
+  var byBatch = state.layout === 'batches';
+  var monthHires = byBatch ? scoped.filter(function (x) { return opDate(x) >= addDays(TODAY, -13); }) : state.month === null ? scoped : hiresInMonth(state.month, scoped);
   var mains = mainCohortsIn(monthHires);
   var offs  = offCycleIn(monthHires);
   var att   = attentionFor(monthHires);
   var attTotal = att.reduce(function (a, r) { return a + r.count; }, 0);
 
   var cal = state.layout === 'calendar';
-  view.appendChild(cal ? calendarBar() : monthBar());
-  view.appendChild(h('div', { class: 'kpi-row' }, [
-    kpi(monthHires.length, 'New employees', state.month === null ? 'Across all months' : fmtMonth(state.month)),
-    kpi(mains.length, 'Main cohorts', mains.length ? fmtDay(mains[0].date) + ' – ' + fmtDay(mains[mains.length - 1].date) : 'None scheduled'),
-    kpi(offs.reduce(function (a, o) { return a + o.hires.length; }, 0), 'Off-cycle employees',
-        offs.length ? plural(offs.length, 'separate date') : 'None'),
-    kpi(attTotal, 'Actions pending', attTotal ? 'Across ' + plural(att.length, 'category', 'categories') : 'Nothing outstanding',
-        attTotal ? 'attention' : null)
-  ]));
+  if (byBatch) renderBatches(view, scoped, attTotal);
+  else {
+    view.appendChild(cal ? calendarBar() : monthBar());
+    view.appendChild(h('div', { class: 'kpi-row' }, [
+      kpi(monthHires.length, 'New employees', state.month === null ? 'Across all months' : fmtMonth(state.month)),
+      kpi(mains.length, 'Main cohorts', mains.length ? fmtDay(mains[0].date) + ' – ' + fmtDay(mains[mains.length - 1].date) : 'None scheduled'),
+      kpi(offs.reduce(function (a, o) { return a + o.hires.length; }, 0), 'Off-cycle employees',
+          offs.length ? plural(offs.length, 'separate date') : 'None'),
+      kpi(attTotal, 'Actions pending', attTotal ? 'Across ' + plural(att.length, 'category', 'categories') : 'Nothing outstanding',
+          attTotal ? 'attention' : null)
+    ]));
 
-  view.appendChild(filterRow(monthHires.length + ' of ' + HIRES.length + ' employees in view'));
+    view.appendChild(filterRow(monthHires.length + ' of ' + HIRES.length + ' employees in view'));
+  }
 
   // The calendar and the two lists below show the same dates, so only one is drawn.
   if (cal) renderCalendar(view, calendarJoins(scoped));
-  else renderCohortLists(view, mains, offs);
+  else if (!byBatch) renderCohortLists(view, mains, offs);
 
   // Hires with no date at all belong to no month, so they would never appear
   // on this page. They are shown regardless of the month selection.
@@ -1223,23 +1400,23 @@ function renderCohortsPage(view) {
   }
 
   // Needs attention
-  view.appendChild(h('div', { class: 'sec-title' }, [
+  if (!byBatch) view.appendChild(h('div', { class: 'sec-title' }, [
     'Needs attention', h('span', { class: 'rule' }), h('span', { class: 'n', text: String(attTotal) })
   ]));
-  var naCard = h('section', { class: 'card' }, [
-    h('div', { class: 'card-h' }, [
-      h('h3', { text: 'What needs doing' }),
-      h('span', { class: 'sub', text: 'Employees joining from ' + fmtDay(ACTION_WINDOW_START) + ' onward' })
-    ])
-  ]);
+  var naCard = byBatch
+    ? h('details', { class: 'card fold', id: 'todo', open: state.all.todo, ontoggle: function (e) { state.all.todo = e.target.open; } }, [h('summary', { text: 'What needs doing (' + attTotal + ')' })])
+    : h('section', { class: 'card' }, [
+      h('div', { class: 'card-h' }, [
+        h('h3', { text: 'What needs doing' }),
+        h('span', { class: 'sub', text: 'Employees joining from ' + fmtDay(ACTION_WINDOW_START) + ' onward' })
+      ])
+    ]);
   if (att.length) {
     var list = h('div', { class: 'na-list' });
     att.sort(function (a, b) {
       var order = { critical: 0, serious: 1, warning: 2 };
       return order[a.rule.sev] - order[b.rule.sev] || b.count - a.count;
     }).forEach(function (r) {
-      var names = r.hires.slice(0, 6).map(function (x) { return x.name; }).join(', ')
-                + (r.hires.length > 6 ? ' +' + (r.hires.length - 6) + ' more' : '');
       var open = state.attentionRule === r.rule.id;
       list.appendChild(h('button', {
         class: 'na-row sev-' + r.rule.sev + (open ? ' open' : ''),
@@ -1256,8 +1433,8 @@ function renderCohortsPage(view) {
             // Severity is stated, not only tinted — the glyph is rule-specific.
             h('span', { class: 'sev-tag sev-' + r.rule.sev, text: r.rule.sev })
           ]),
-          r.rule.hint ? h('div', { class: 's', text: r.rule.hint }) : null,
-          h('div', { class: 'who', text: open ? r.hires.map(function (x) { return x.name; }).join(', ') : names })
+          open && r.rule.hint ? h('div', { class: 's', text: r.rule.hint }) : null,
+          open ? h('div', { class: 'who', text: r.hires.map(function (x) { return x.name; }).join(', ') }) : null
         ]),
         h('span', { class: 'ct', text: String(r.count) }),
         h('span', { class: 'chev', 'aria-hidden': 'true', text: open ? '⌃' : '⌄' })
@@ -1273,9 +1450,9 @@ function renderCohortsPage(view) {
   view.appendChild(naCard);
 
   // Automation status — informational only.
-  view.appendChild(h('div', { class: 'sec-title' }, ['Process automation', h('span', { class: 'rule' })]));
   var a = DATA.automation || { manual: [], automated: [] };
-  view.appendChild(h('section', { class: 'card' }, [
+  view.appendChild(h('details', { class: 'card fold', open: state.all.auto, ontoggle: function (e) { state.all.auto = e.target.open; } }, [
+    h('summary', { text: 'What is automated, and what is still manual' }),
     h('div', { class: 'auto-grid' }, [
       h('div', { class: 'auto-col manual' }, [
         h('h4', {}, ['◐ Still manual']),
@@ -1285,9 +1462,7 @@ function renderCohortsPage(view) {
         h('h4', {}, ['◉ Automated']),
         h('ul', {}, a.automated.map(function (s) { return h('li', { text: s }); }))
       ])
-    ]),
-    h('div', { class: 'auto-note',
-      text: 'Reference only — this panel describes the process, it does not report live trigger health.' })
+    ])
   ]));
 }
 
@@ -1412,6 +1587,7 @@ function hireCard(hire) {
       kv('Onboarding task', hire.ctaStatus || 'Not set'),
       kv('System access', hire.oktaActivated ? fmtDay(hire.oktaActivated) : (hasStarted(hire) ? 'Pending' : 'Not due yet'),
          hire.oktaActivated ? '' : (hasStarted(hire) ? 'missing' : 'pending')),
+      trackedFor('lmsSetup', hire.source) ? kv('LMS setup', hire.lmsSetup ? fmtDay(hire.lmsSetup) : 'Not done', hire.lmsSetup ? '' : 'pending') : null,
       kv('Device ship date', hire.deviceShipDate ? fmtDay(hire.deviceShipDate) : 'Not recorded',
          hire.deviceShipDate ? '' : 'pending'),
       hire.pilot ? kv('Fast-track', hire.pilotTrack + (hire.pilotCoach ? ' · ' + hire.pilotCoach : '')) : null,
@@ -1571,43 +1747,150 @@ function renderCohortDetail(view) {
 
 /* ========================================================= PAGE: ANALYTICS */
 
+// Long lists show the first few rows. The rest appear only when asked for.
+function shortList(name, rows, limit) {
+  return state.all[name] || rows.length <= limit + 1 ? rows : rows.slice(0, limit);
+}
+function moreButton(name, total, limit, what) {
+  if (total <= limit + 1) return null;
+  var on = !!state.all[name];
+  return h('button', { type: 'button', id: 'more-' + name, class: 'more-btn', 'aria-expanded': String(on),
+    text: on ? 'Show fewer' : 'Show all ' + total + ' ' + what,
+    onclick: function () { state.all[name] = !on; render(); } });
+}
+function searchBox(id, key, label, onType) {
+  return h('div', { class: 'ex-search' }, [
+    h('span', { 'aria-hidden': 'true', text: '⌕' }),
+    h('input', { type: 'text', id: id, value: state[key], 'aria-label': label, placeholder: label, autocomplete: 'off',
+      oninput: function (e) { state[key] = e.target.value; if (onType) onType(); render(); } }),
+    state[key] ? h('button', { type: 'button', 'aria-label': 'Clear search', text: '×',
+      onclick: function () { state[key] = ''; render(); var n = document.getElementById(id); if (n) n.focus(); } }) : null
+  ]);
+}
+function nameHit(x, q) {
+  return [x.name, x.jobTitle].join(' ').toLowerCase().indexOf(q) !== -1;
+}
+
+/* Find people: one panel for every grouping. Numbers first; names appear when a
+   group is opened, and a person's details when that person is opened. */
+var EX_TABS = [
+  { id: 'manager', hue: 'blue',   label: 'Manager',    many: 'managers',    filter: 'manager',   keys: function (x) { return [x.managerName || 'No manager listed']; } },
+  { id: 'fn', hue: 'teal',        label: 'Team',       many: 'teams',       filter: 'fn',        keys: function (x) { return [x.fn || 'Other']; } },
+  { id: 'region', hue: 'violet',    label: 'Region',     many: 'regions',     filter: 'region',    keys: function (x) { return [x.region || 'Unknown']; } },
+  { id: 'dept', hue: 'indigo',      label: 'Department', many: 'departments', filter: 'dept',      keys: function (x) { return [x.department || 'Not specified']; } },
+  { id: 'hrbp', hue: 'rose',      label: 'HRBP',       many: 'HRBPs',       filter: 'hrbp',      keys: function (x) { return [x.hrbp || 'Not assigned']; } },
+  { id: 'recruiter', hue: 'orange', label: 'Recruiter',  many: 'recruiters',  filter: 'recruiter', keys: function (x) { return recruitersOf(x); } }
+];
+// Line icons for the tabs. Colour is never the only sign: every tab has a word and an icon.
+var EX_ICONS = {
+  manager:   ['M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8z', 'M4.500 20.500c0-3.900 3.300-6.500 7.500-6.500s7.500 2.600 7.500 6.500'],
+  fn:        ['M4 4h6.500v6.500H4z', 'M13.500 4H20v6.500h-6.500z', 'M4 13.500h6.500V20H4z', 'M13.500 13.500H20V20h-6.500z'],
+  region:    ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M3 12h18', 'M12 3c3 3 3 15 0 18c-3-3-3-15 0-18z'],
+  dept:      ['M4 20.500V8l8-4.500L20 8v12.500z', 'M9.500 20.500v-6h5v6'],
+  hrbp:      ['M12 20s-7.500-4.600-7.500-10A4.300 4.300 0 0 1 12 7.400 4.300 4.300 0 0 1 19.500 10c0 5.400-7.500 10-7.500 10z'],
+  recruiter: ['M10.500 17a6.500 6.500 0 1 0 0-13 6.500 6.500 0 0 0 0 13z', 'M15.500 15.500L20.500 20.500']
+};
+function tabIcon(id) {
+  return svgEl('svg', { viewBox: '0 0 24 24', width: '18', height: '18', fill: 'none', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' },
+    EX_ICONS[id].map(function (p) { return svgEl('path', { d: p }); }));
+}
+function exploreGroups(list, tab) {
+  var g = {};
+  list.forEach(function (x) { tab.keys(x).forEach(function (k) { (g[k] || (g[k] = [])).push(x); }); });
+  return g;
+}
+// How many people fit side by side: three on a computer, two on a tablet, one on a phone.
+function peopleCols() { var w = window.innerWidth; return w >= 1000 ? 3 : w >= 680 ? 2 : 1; }
+// Names run down each column. A person opens inside their own column, so several
+// people can be open side by side and compared.
+function peopleList(name, list) {
+  var n = peopleCols(), limit = n === 1 ? 6 : n * 3;
+  var rows = shortList(name, byName(list), limit), cols = [], at = 0;
+  for (var c = 0; c < n; c++) {
+    var size = Math.ceil((rows.length - at) / (n - c));
+    if (size > 0) cols.push(rows.slice(at, at + size));
+    at += size;
+  }
+  return h('div', { class: 'cal-card ex-people' }, [
+    h('div', { class: 'ex-cols', style: 'grid-template-columns:repeat(' + n + ',minmax(0,1fr))' }, cols.map(function (col) {
+      return h('ul', { class: 'who' }, col.map(function (x) {
+        var open = !!state.exPeople[x.id];
+        return personRow(x, open, function () { state.exPeople[x.id] = !open; render(); });
+      }));
+    })),
+    moreButton(name, list.length, limit, 'people')
+  ]);
+}
+function explorer(scoped) {
+  var tab = EX_TABS.filter(function (t) { return t.id === state.exTab; })[0];
+  var q = state.exQuery.trim().toLowerCase();
+  var groups = exploreGroups(scoped, tab);
+  var counts = {}; Object.keys(groups).forEach(function (k) { counts[k] = groups[k].length; });
+  var keys = state.exSort === 'name' ? Object.keys(groups).sort(function (a, b) { return a.localeCompare(b); }) : byCountDesc(counts);
+  var max = Math.max.apply(null, keys.map(function (k) { return counts[k]; }).concat([1]));
+  var hits = q ? scoped.filter(function (x) { return nameHit(x, q); }) : [];
+  if (q) keys = keys.filter(function (k) { return k.toLowerCase().indexOf(q) !== -1; });
+
+  function group(k) {
+    var open = state.exOpen === k, id = 'ex-' + tab.id + '-' + slugId(k);
+    var need = groups[k].filter(function (x) { return hireFlags(x).length; }).length;
+    return h('li', { class: open ? 'open' : '' }, [
+      h('button', { type: 'button', id: id, class: 'ex-row', 'aria-expanded': String(open),
+        onclick: function () { state.exOpen = open ? null : k; state.exPeople = {}; state.all.exp = false; render(); } }, [
+        h('b', { text: k }),
+        h('span', { class: 'ex-bar', 'aria-hidden': 'true' }, [h('i', { style: 'width:' + Math.max(3, Math.round(counts[k] / max * 100)) + '%' })]),
+        h('span', { class: 'ex-n' }, [String(counts[k]), h('span', { class: 'sr', text: counts[k] === 1 ? ' person' : ' people' })]),
+        h('span', { class: 'ex-c', 'aria-hidden': 'true' })
+      ]),
+      open ? h('div', { class: 'ex-in' }, [
+        h('div', { class: 'ex-sum' }, [
+          h('span', { class: need ? 'need' : 'fine', text: need ? plural(need, 'person needs', 'people need') + ' attention' : 'Everyone is on track' }),
+          h('button', { type: 'button', class: 'chip-btn', text: 'See start dates',
+            onclick: function () { state.filters[tab.filter] = k; state.layout = 'list'; go('cohorts', { month: null }); } })
+        ]),
+        peopleList('exp', groups[k])
+      ]) : null
+    ]);
+  }
+
+  var shown = q ? keys : shortList('exg', keys, 6);
+  if (!q && state.exOpen && groups[state.exOpen] && shown.indexOf(state.exOpen) === -1) shown = shown.concat([state.exOpen]);
+  return h('section', { class: 'card ex hue-' + tab.hue, 'aria-label': 'Find people' }, [
+    h('div', { class: 'ex-top' }, [
+      h('h3', { text: 'Find people' }),
+      searchBox('ex-search', 'exQuery', 'Search a person, role or ' + (tab.id === 'hrbp' ? 'HRBP' : tab.label.toLowerCase()),
+        function () { state.exOpen = null; state.exPeople = {}; state.all.exh = false; })
+    ]),
+    h('div', { class: 'ex-tabs', role: 'group', 'aria-label': 'Group people by' }, EX_TABS.map(function (t) {
+      return h('button', { type: 'button', id: 'ex-tab-' + t.id, class: 'ex-tab hue-' + t.hue + (t === tab ? ' on' : ''), 'aria-pressed': String(t === tab),
+        onclick: function () { state.exTab = t.id; state.exOpen = null; state.exPeople = {}; state.all.exg = false; render(); } }, [tabIcon(t.id), t.label]);
+    })),
+    q ? h('p', { class: 'ex-note', role: 'status', text: hits.length || keys.length
+      ? [keys.length ? plural(keys.length, tab.label === 'HRBP' ? tab.label : tab.label.toLowerCase(), tab.many) : '', hits.length ? plural(hits.length, 'person', 'people') : ''].filter(Boolean).join(' and ') + ' found'
+      : 'Nothing matches “' + state.exQuery.trim() + '”. Try part of a name.' }) : null,
+    keys.length ? h('ul', { class: 'ex-list' }, shown.map(group)) : null,
+    !q && !keys.length ? h('div', { class: 'empty', text: 'No data in the current selection.' }) : null,
+    !q ? h('div', { class: 'ex-foot' }, [
+      moreButton('exg', keys.length, 6, tab.many),
+      h('button', { type: 'button', id: 'ex-sort', class: 'more-btn', text: state.exSort === 'name' ? 'Sort by number' : 'Sort A to Z',
+        onclick: function () { state.exSort = state.exSort === 'name' ? 'count' : 'name'; render(); } })
+    ]) : null,
+    hits.length && !(state.exOpen && keys.length) ? peopleList('exh', hits) : null
+  ]);
+}
+
 function renderAnalytics(view) {
   var scoped = applyFilters(HIRES);
   var joined = scoped.filter(function (x) { return x.startDate && x.startDate <= TODAY; });
   var fns   = tally(scoped, function (x) { return x.fn || 'Other'; });
-  var depts = tally(scoped, function (x) { return (x.department || '').trim() || 'Not specified'; });
-  var regs  = tally(scoped, function (x) { return x.region || 'Unknown'; });
-  // Same grouping as `fns` / `regs` above, but keeping the employee names
-  // alongside each count for the two data tables below — the tally() helper
-  // only returns counts, so this walks the scoped list once more.
-  var fnGroups = {};
-  scoped.forEach(function (x) {
-    var k = x.fn || 'Other';
-    (fnGroups[k] || (fnGroups[k] = [])).push(x.name);
-  });
-  var regGroups = {};
-  scoped.forEach(function (x) {
-    var k = x.region || 'Unknown';
-    (regGroups[k] || (regGroups[k] = [])).push(x.name);
-  });
-  var hrbps = tally(scoped, function (x) { return (x.hrbp || '').trim() || 'Not assigned'; });
-  // One hire can credit several recruiters, exactly as the current dashboard does.
-  var recs  = tally(scoped, recruitersOf);
   var months = tally(scoped.filter(function (x) { return !isUndated(x); }),
                      function (x) { return ym(opDate(x)); });
-  var mgrs = {};
-  scoped.forEach(function (x) {
-    var k = (x.managerName || '').trim() || 'No manager listed';
-    var m = mgrs[k] || (mgrs[k] = { count: 0, hires: [], months: {} });
-    m.count++; m.hires.push(x.name);
-    var day = opDate(x);
-    if (day) m.months[fmtMonthShort(day).replace(/(\d\d)$/, '20$1')] = true;
-  });
+  var mgrs = tally(scoped, function (x) { return x.managerName || 'No manager listed'; });
 
   view.appendChild(h('div', { style: 'display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:16px' }, [
     h('h2', { style: 'font-size:22px;font-weight:680;letter-spacing:-.6px', text: 'Onboarding analytics' }),
     h('span', { class: 'muted', style: 'font-size:12px',
-      text: 'Reference date ' + fmtLong(TODAY) + ' · ' + scoped.length + ' of ' + HIRES.length + ' employees in scope' })
+      text: scoped.length + ' of ' + HIRES.length + ' employees' })
   ]));
 
   // Reuses the existing .kpi-row grid (auto-fit, wraps on narrow screens) —
@@ -1620,190 +1903,21 @@ function renderAnalytics(view) {
   var joinedPct = scoped.length ? (joined.length / scoped.length * 100) : 0;
   var startingSoonPct = scoped.length ? (100 - joinedPct) : 0;
   view.appendChild(h('div', { class: 'kpi-row' }, [
-    statTile('Total employees tracked', statIconBody(iconPeople(), scoped.length), 'Tracker + pre-May archive.'),
-    statTile('Already joined', ring(joinedPct), 'On or before ' + fmtDay(TODAY) + '.'),
-    statTile('Starting soon', ring(startingSoonPct), 'After ' + fmtDay(TODAY) + '.'),
-    statTile('Teams / functions', statIconBody(iconTeams(), Object.keys(fns).length), 'Distinct teams tracked.'),
-    statTile('Hiring managers', statIconBody(iconManager(), Object.keys(mgrs).length), 'Unique hiring managers.')
+    statTile('Total employees tracked', statIconBody(iconPeople(), scoped.length), null, 'sky'),
+    statTile('Already joined', ring(joinedPct), 'By ' + fmtDay(TODAY), 'green'),
+    statTile('Starting soon', ring(startingSoonPct), 'After ' + fmtDay(TODAY), 'amber'),
+    statTile('Teams / functions', statIconBody(iconTeams(), Object.keys(fns).length), null, 'teal'),
+    statTile('Hiring managers', statIconBody(iconManager(), Object.keys(mgrs).length), null, 'blue')
   ]));
 
-  view.appendChild(filterRow(scoped.length + ' employees in scope'));
+  view.appendChild(filterRow(scoped.length + ' employees'));
+
+  view.appendChild(explorer(scoped));
 
   view.appendChild(h('div', { class: 'sec-title' }, ['Hiring over time', h('span', { class: 'rule' })]));
   view.appendChild(chartCard('Employees by month',
-    'By operational start month — off-cycle employees counted on their joining date · ' +
-    fmtMonthShort(ym(TODAY)) + ' is the current month',
+    null,
     columnChart(months, fmtMonthShort, ym(TODAY)), months, 'Month', fmtMonthShort, true));
-
-  view.appendChild(h('div', { class: 'sec-title' }, ['Where the employees are', h('span', { class: 'rule' })]));
-  view.appendChild(h('div', { class: 'chart-grid' }, [
-    chartCard('Employees by team / function', 'Click a team to filter the cohort view',
-      hbarChart(fns, {
-        selected: state.filters.fn,
-        onPick: function (k) { state.filters.fn = state.filters.fn === k ? '' : k; go('cohorts', { month: null }); }
-      }), fns, 'Team / function'),
-    chartCard('Employees by department', 'Tracker department column',
-      hbarChart(depts, {
-        limit: 14, selected: state.filters.dept,
-        onPick: function (k) {
-          if (k.indexOf('Other (') === 0) return;
-          state.filters.dept = state.filters.dept === k ? '' : k; go('cohorts', { month: null });
-        }
-      }), depts, 'Department'),
-    chartCard('Employees by region', null,
-      hbarChart(regs, {
-        selected: state.filters.region,
-        onPick: function (k) { state.filters.region = state.filters.region === k ? '' : k; go('cohorts', { month: null }); }
-      }), regs, 'Region'),
-    chartCard('Employees by HRBP', 'Unassigned kept as its own category',
-      hbarChart(hrbps, {
-        selected: state.filters.hrbp,
-        onPick: function (k) { state.filters.hrbp = state.filters.hrbp === k ? '' : k; go('cohorts', { month: null }); }
-      }), hrbps, 'HRBP'),
-    chartCard('Employees by recruiter', 'Not listed kept as its own category',
-      hbarChart(recs, {
-        selected: state.filters.recruiter,
-        onPick: function (k) { state.filters.recruiter = state.filters.recruiter === k ? '' : k; go('cohorts', { month: null }); }
-      }), recs, 'Recruiter')
-  ]));
-
-  // ------------------------------------------------------- manager table
-  view.appendChild(h('div', { class: 'sec-title' }, ['Hiring managers', h('span', { class: 'rule' })]));
-  var keys = Object.keys(mgrs).filter(function (k) {
-    if (!state.mgrQuery) return true;
-    var q = state.mgrQuery.toLowerCase();
-    return (k + ' ' + mgrs[k].hires.join(' ')).toLowerCase().indexOf(q) !== -1;
-  });
-  keys.sort(function (a, b) {
-    var dir = state.mgrSortDir === 'asc' ? 1 : -1;
-    if (state.mgrSort === 'name')  return a.localeCompare(b) * dir;
-    if (state.mgrSort === 'month') {
-      var am = Object.keys(mgrs[a].months)[0] || '', bm = Object.keys(mgrs[b].months)[0] || '';
-      return (d2(am) - d2(bm)) * dir || a.localeCompare(b);
-    }
-    return (mgrs[a].count - mgrs[b].count) * dir || a.localeCompare(b);
-  });
-  function d2(label) {           // "Sep 2026" -> sortable number
-    var p = label.split(' '); if (p.length < 2) return 0;
-    return (+p[1]) * 12 + MONTHS_SHORT.indexOf(p[0]);
-  }
-  function th(label, key, num) {
-    return h('th', {
-      class: 'sortable' + (num ? ' num' : ''),
-      onclick: function () {
-        if (state.mgrSort === key) state.mgrSortDir = state.mgrSortDir === 'asc' ? 'desc' : 'asc';
-        else { state.mgrSort = key; state.mgrSortDir = key === 'name' ? 'asc' : 'desc'; }
-        render();
-      }
-    }, [label, state.mgrSort === key ? h('span', { class: 'ar', text: state.mgrSortDir === 'asc' ? '▲' : '▼' }) : null]);
-  }
-  view.appendChild(h('section', { class: 'card' }, [
-    h('div', { class: 'card-h' }, [
-      h('h3', { text: 'Employees by manager' }),
-      h('span', { class: 'sub', text: keys.length + ' of ' + Object.keys(mgrs).length })
-    ]),
-    h('div', { class: 'card-b' }, [
-      h('div', { class: 'toolbar' }, [
-        h('input', {
-          type: 'text', id: 'mgr-search', value: state.mgrQuery, 'aria-label': 'Search manager or new employee',
-          placeholder: 'Search manager or new employee name…',
-          oninput: function (e) { state.mgrQuery = e.target.value; render(); }
-        })
-      ]),
-      h('div', { class: 'mgr-wrap' }, [
-        h('table', { class: 'mgr-table' }, [
-          h('thead', {}, [h('tr', {}, [th('Manager', 'name'), th('Employees', 'hires', true),
-                                       th('Months', 'month'), h('th', { text: 'New employees' })])]),
-          h('tbody', {}, keys.length ? keys.map(function (k) {
-            return h('tr', {}, [
-              h('td', {}, [h('b', { text: k })]),
-              h('td', { class: 'num', text: String(mgrs[k].count) }),
-              h('td', { text: Object.keys(mgrs[k].months).join(', ') }),
-              h('td', { class: 'names', text: mgrs[k].hires.join(', ') })
-            ]);
-          }) : [h('tr', {}, [h('td', { colspan: '4' }, [h('div', { class: 'empty', text: 'No manager or employee matches that search.' })])])])
-        ])
-      ])
-    ])
-  ]));
-
-  // --------------------------------------------- team/function + region tables
-  // Same th()/sort pattern as the manager table above, but each table gets
-  // its own sort state (state.fnTableSort / state.regTableSort) so sorting
-  // one never disturbs the other.
-  function makeTh(sortField, dirField) {
-    return function (label, key, num) {
-      return h('th', {
-        class: 'sortable' + (num ? ' num' : ''),
-        onclick: function () {
-          if (state[sortField] === key) state[dirField] = state[dirField] === 'asc' ? 'desc' : 'asc';
-          else { state[sortField] = key; state[dirField] = key === 'name' ? 'asc' : 'desc'; }
-          render();
-        }
-      }, [label, state[sortField] === key ? h('span', { class: 'ar', text: state[dirField] === 'asc' ? '▲' : '▼' }) : null]);
-    };
-  }
-  function sortedKeys(counts, sortField, dirField) {
-    var dir = state[dirField] === 'asc' ? 1 : -1;
-    return Object.keys(counts).sort(function (a, b) {
-      if (state[sortField] === 'name') return a.localeCompare(b) * dir;
-      return (counts[a] - counts[b]) * dir || a.localeCompare(b);
-    });
-  }
-
-  var thFn = makeTh('fnTableSort', 'fnTableSortDir');
-  var fnKeys = sortedKeys(fns, 'fnTableSort', 'fnTableSortDir');
-  // Tinted card header (--accent-050) separates this table from the chart
-  // grid above it. --ink / --ink-3 keep the documented 17.06:1 / 5.19:1
-  // contrast on this near-white tint, the same as they clear on --surface.
-  view.appendChild(h('section', { class: 'card', style: 'margin-top:16px' }, [
-    h('div', { class: 'card-h', style: 'background:var(--accent-050)' }, [
-      h('h3', { text: 'Employees by team / function' }),
-      h('span', { class: 'sub', text: plural(fnKeys.length, 'team / function') })
-    ]),
-    h('div', { class: 'card-b' }, [
-      h('div', { class: 'mgr-wrap' }, [
-        h('table', { class: 'mgr-table' }, [
-          h('thead', {}, [h('tr', {}, [thFn('Team / function', 'name'), thFn('Count', 'count', true),
-                                       h('th', { text: 'Employees' })])]),
-          h('tbody', {}, fnKeys.length ? fnKeys.map(function (k) {
-            return h('tr', {}, [
-              h('td', {}, [h('b', { text: k })]),
-              h('td', { class: 'num', text: String(fns[k]) }),
-              h('td', { class: 'names', text: (fnGroups[k] || []).join(', ') })
-            ]);
-          }) : [h('tr', {}, [h('td', { colspan: '3' }, [h('div', { class: 'empty', text: 'No data in the current selection.' })])])])
-        ])
-      ])
-    ])
-  ]));
-
-  var thReg = makeTh('regTableSort', 'regTableSortDir');
-  var regKeys = sortedKeys(regs, 'regTableSort', 'regTableSortDir');
-  // Second tint (--accent-2-050, the brand-soft cyan wash) so the eye can
-  // tell the two new tables apart at a glance; text inside stays on --ink /
-  // --ink-3 rather than the cyan ramp, so contrast is unaffected.
-  view.appendChild(h('section', { class: 'card', style: 'margin-top:16px' }, [
-    h('div', { class: 'card-h', style: 'background:var(--accent-2-050)' }, [
-      h('h3', { text: 'Employees by region' }),
-      h('span', { class: 'sub', text: plural(regKeys.length, 'region') })
-    ]),
-    h('div', { class: 'card-b' }, [
-      h('div', { class: 'mgr-wrap' }, [
-        h('table', { class: 'mgr-table' }, [
-          h('thead', {}, [h('tr', {}, [thReg('Region', 'name'), thReg('Count', 'count', true),
-                                       h('th', { text: 'Employees' })])]),
-          h('tbody', {}, regKeys.length ? regKeys.map(function (k) {
-            return h('tr', {}, [
-              h('td', {}, [h('b', { text: k })]),
-              h('td', { class: 'num', text: String(regs[k]) }),
-              h('td', { class: 'names', text: (regGroups[k] || []).join(', ') })
-            ]);
-          }) : [h('tr', {}, [h('td', { colspan: '3' }, [h('div', { class: 'empty', text: 'No data in the current selection.' })])])])
-        ])
-      ])
-    ])
-  ]));
 }
 
 /* ========================================================== PAGE: SESSIONS */
@@ -2016,7 +2130,7 @@ function renderFastTrack(view) {
     h('span', { class: 'tag pilot', text: 'SEPARATE PROGRAMME' })
   ]));
   view.appendChild(h('p', { class: 'muted', style: 'font-size:12.5px;margin-bottom:18px',
-    text: 'A separate programme running alongside the standard onboarding cadence. Membership is tracked on its own sheet and matched to employees by work email.' }));
+    text: 'Runs alongside standard onboarding.' }));
 
   view.appendChild(h('div', { class: 'kpi-row' }, [
     kpi(members.length, 'Members'),
@@ -2037,15 +2151,18 @@ function renderFastTrack(view) {
   view.appendChild(h('div', { class: 'sec-title' }, [
     'Members', h('span', { class: 'rule' }), h('span', { class: 'n', text: String(members.length) })
   ]));
+  var ftq = state.ftQuery.trim().toLowerCase();
+  var found = members.filter(function (x) { return !ftq || [x.name, x.jobTitle, x.pilotTrack, x.pilotCoach].join(' ').toLowerCase().indexOf(ftq) !== -1; })
+    .sort(function (a, b) { return a.startDate.localeCompare(b.startDate) || a.name.localeCompare(b.name); });
   view.appendChild(h('section', { class: 'card' }, [
+    h('div', { class: 'ex-top' }, [searchBox('ft-search', 'ftQuery', 'Search a member, role, track or coach')]),
+    !found.length ? h('div', { class: 'empty', text: 'Nobody matches that search.' }) :
     h('div', { class: 'card-b' }, [h('div', { class: 'mgr-wrap' }, [
       h('table', { class: 'mgr-table ft' }, [
         h('thead', {}, [h('tr', {}, [h('th', { text: 'Member' }), h('th', { text: 'Role' }),
                                      h('th', { text: 'Track' }), h('th', { text: 'Coach' }),
                                      h('th', { text: 'Started' }), h('th', { text: 'Status' })])]),
-        h('tbody', {}, members.slice().sort(function (a, b) {
-          return a.startDate.localeCompare(b.startDate) || a.name.localeCompare(b.name);
-        }).map(function (x) {
+        h('tbody', {}, shortList('ft', found, 8).map(function (x) {
           return h('tr', {}, [
             h('td', {}, [h('b', { text: x.name })]),
             h('td', { class: 'names', text: x.jobTitle }),
@@ -2056,7 +2173,7 @@ function renderFastTrack(view) {
           ]);
         }))
       ])
-    ])])
+    ]), moreButton('ft', found.length, 8, 'members')])
   ]));
 
   view.appendChild(h('div', { style: 'margin-top:16px' }, [
@@ -2171,7 +2288,8 @@ function renderFirst90(view) {
     h('select', { id: 'p90-mgr', 'aria-label': 'Hiring manager', onchange: function (e) { state.planMgr = e.target.value; render(); } },
       [h('option', { value: '', text: 'All hiring managers' })].concat(uniq(everyone.map(function (x) { return x.managerName; }).filter(Boolean)).sort().map(function (m) {
         return h('option', { value: m, selected: m === mgr, text: m });
-      })))
+      }))),
+    searchBox('p90-search', 'planQuery', 'Search a new joiner or role')
   ]));
 
   // What leadership asks for, counted from the same check-ins.
@@ -2197,10 +2315,11 @@ function renderFirst90(view) {
     return h('button', { type: 'button', id: 'p90-f-' + (c[0] || 'all'), class: 'cal-chip' + (f === c[0] ? ' on' : ''), 'aria-pressed': String(f === c[0]),
       onclick: function () { state.planStatus = c[0]; render(); } }, [c[1], ' ', h('b', { text: String(n) })]);
   })));
-  var list = people.filter(function (o) { return !f || o.s === f; }).sort(function (a, b) {
+  var pq = state.planQuery.trim().toLowerCase();
+  var list = people.filter(function (o) { return (!f || o.s === f) && (!pq || nameHit(o.x, pq)); }).sort(function (a, b) {
     return order.indexOf(a.s) - order.indexOf(b.s) || a.p.start.localeCompare(b.p.start) || a.x.name.localeCompare(b.x.name);
   });
-  view.appendChild(h('div', { class: 'card p90-list' }, list.length ? list.map(function (o) {
+  view.appendChild(h('div', { class: 'card p90-list' }, list.length ? shortList('p90', list, 8).map(function (o) {
     return h('button', { type: 'button', class: 'p90-row', onclick: function () { openPlan(o.x.id); } }, [
       h('span', { class: 'avatar', 'aria-hidden': 'true', text: initials(o.x) }),
       h('span', { class: 'nm' }, [h('b', { text: o.x.name }), h('small', { text: o.x.jobTitle || 'Role not recorded' }), h('small', { text: 'Manager: ' + (o.x.managerName || 'Not listed') })]),
@@ -2208,7 +2327,7 @@ function renderFirst90(view) {
       planTrack(o.p),
       h('span', { class: 'tag ' + PLAN_STATUS[o.s][1], text: PLAN_STATUS[o.s][0] })
     ]);
-  }) : [h('p', { class: 'muted', style: 'padding:22px', text: 'Nobody has this status right now.' })]));
+  }).concat([moreButton('p90', list.length, 8, 'people')]) : [h('p', { class: 'muted', style: 'padding:22px', text: pq ? 'Nobody matches that search.' : 'Nobody has this status right now.' })]));
 
   view.appendChild(roiCard());
 }
@@ -2333,6 +2452,204 @@ function renderSearch(view) {
 // The hash keeps a view shareable and survives a reload. It is written on
 // navigation and read on load / back-button, never in the middle of a render.
 var muteHash = false;
+/* ==================================================== PAGE: Team and Bench
+   For a recruitment company: who is learning, who is working for a client, who
+   is on the bench and why. Every person here is made up. The bench reason is
+   always shown, because "the client has no openings" and "results are below
+   target" need different action and must never look the same. */
+var TARGET = { calls: 300, resumes: 25, interviews: 4 };      // agreed target for 30 days
+var THEORY_DAYS = 15, OJT_DAYS = 30;
+var DUTIES = {
+  'Trainee Recruiter': ['Finish 15 days of theory', 'Practise calls with a coach', 'Learn how to match a resume to a job'],
+  'Sourcer':           ['Find candidates', 'Make the first call', 'Pass good matches to a recruiter'],
+  'Recruiter':         ['Call candidates', 'Check skills and fit', 'Submit resumes to the client', 'Arrange interviews', 'Follow up until the joining day'],
+  'Senior Recruiter':  ['Look after one client', 'Submit resumes and arrange interviews', 'Follow up on payment', 'Coach new recruiters']
+};
+var REASONS = {
+  openings: { label: 'Client has no openings',  hue: 'sky',   note: 'Not a performance issue', act: 'Move to another client' },
+  ended:    { label: 'Client contract ended',   hue: 'violet', note: 'Not a performance issue', act: 'Match to a new client' },
+  results:  { label: 'Client stopped: low results', hue: 'red', note: 'The client asked for a change after 2 months', act: 'Check tools, find the issue, coach' }
+};
+// n = calls, resumes, interviews, placed, paid in the last 30 days
+var TEAM = [
+  { id: 't1',  name: 'Rhea Malhotra',  role: 'Senior Recruiter', joined: '2026-02-02', theory: 88, ojt: 84, stage: 'client', client: 'Client A', n: [412, 38, 9, 2, 2], money: 14000 },
+  { id: 't2',  name: 'Daniel Okoro',   role: 'Recruiter', joined: '2026-03-09', theory: 81, ojt: 79, stage: 'client', client: 'Client B', n: [365, 31, 6, 1, 1], money: 7000 },
+  { id: 't3',  name: 'Priyanka Sen',   role: 'Recruiter', joined: '2026-04-06', theory: 90, ojt: 86, stage: 'client', client: 'Client A', n: [388, 34, 7, 1, 1], money: 7000 },
+  { id: 't4',  name: 'Luis Herrera',   role: 'Recruiter', joined: '2026-05-04', theory: 77, ojt: 80, stage: 'client', client: 'Client C', n: [440, 27, 4, 1, 0], money: 0 },
+  { id: 't5',  name: 'Amara Nwosu',    role: 'Sourcer',   joined: '2026-06-01', theory: 84, ojt: 82, stage: 'client', client: 'Client B', n: [350, 29, 5, 1, 1], money: 6500 },
+  { id: 't6',  name: 'Karan Bhatt',    role: 'Recruiter', joined: '2026-05-25', theory: 72, ojt: 61, stage: 'bench', client: 'Client A', n: [140, 6, 1, 0, 0], money: 0, reason: 'results', since: '2026-09-07', next: 'Two weeks of call coaching. Review on Sep 21.' },
+  { id: 't7',  name: 'Mei Ling Goh',   role: 'Recruiter', joined: '2026-04-20', theory: 89, ojt: 85, stage: 'bench', client: 'Client C', n: [310, 26, 5, 1, 1], money: 6800, reason: 'openings', since: '2026-08-31', next: 'Ready now. Offer to Client A.' },
+  { id: 't8',  name: 'Thomas Reed',    role: 'Sourcer',   joined: '2026-05-18', theory: 80, ojt: 78, stage: 'bench', client: 'Client C', n: [305, 25, 4, 0, 0], money: 0, reason: 'openings', since: '2026-09-04', next: 'Ready now. Offer to Client B.' },
+  { id: 't9',  name: 'Farah Siddiqui', role: 'Senior Recruiter', joined: '2026-01-12', theory: 92, ojt: 90, stage: 'bench', client: 'Client D', n: [330, 30, 6, 1, 1], money: 7200, reason: 'ended', since: '2026-09-02', next: 'Lead the next new client.' },
+  { id: 't10', name: 'Naveen Rao',     role: 'Trainee Recruiter', joined: '2026-08-17', theory: 83, ojt: 74, stage: 'ojt', n: [96, 5, 1, 0, 0], money: 0 },
+  { id: 't11', name: 'Chloe Martin',   role: 'Trainee Recruiter', joined: '2026-08-17', theory: 79, ojt: 68, stage: 'ojt', n: [82, 4, 0, 0, 0], money: 0 },
+  { id: 't12', name: 'Ibrahim Yusuf',  role: 'Trainee Recruiter', joined: '2026-09-01', theory: 82, stage: 'theory' },
+  { id: 't13', name: 'Ana Pereira',    role: 'Trainee Recruiter', joined: '2026-09-01', theory: 87, stage: 'theory' },
+  { id: 't14', name: 'Vikram Joshi',   role: 'Trainee Recruiter', joined: '2026-09-07', theory: 75, stage: 'theory' }
+];
+// Support check. tools: 2 = every day, 1 = sometimes, 0 = not used, in TOOLS order.
+var TOOLS = ['Calling tool', 'Job portal search', 'Candidate tracker', 'LMS lessons'];
+var TOOL_USE = { t4: [2, 2, 2, 1], t8: [2, 2, 2, 2], t6: [1, 1, 0, 1], t10: [2, 2, 1, 2], t11: [2, 1, 1, 2] };
+var SUPPORT = {
+  t6: { why: 'The client stopped after 2 months',
+        issues: ['Makes few calls each day', 'Sends resumes that do not match the job', 'Keeps notes on paper, so follow-ups are missed'],
+        plan: [['Sep 14', 'Show the candidate tracker, side by side'], ['Sep 16', 'Listen to 5 calls together'], ['Sep 21', 'Review results and decide the next client']] },
+  t11: { why: 'OJT score is behind the batch',
+        issues: ['Unsure which words to search on the job portal', 'Calls are long, so fewer are made'],
+        plan: [['Sep 14', 'Practise job portal searches with a coach'], ['Sep 18', 'Use a short call script'], ['Sep 25', 'Check the OJT score again']] }
+};
+function batchName(x) { return MONTHS_LONG[+x.joined.slice(5, 7) - 1] + ' batch'; }
+// Others who joined in the same month and have work results. The person is left out of the average.
+function batchMates(x) { return TEAM.filter(function (y) { return y !== x && y.n && y.joined.slice(0, 7) === x.joined.slice(0, 7); }); }
+function supportPanel() {
+  var ids = Object.keys(SUPPORT), x = TEAM.filter(function (y) { return y.id === state.tbSupport && SUPPORT[y.id]; })[0];
+  function close() { var id = state.tbSupport; state.tbSupport = null; render(); var b = document.getElementById('sp-' + id); if (b) b.focus(); }
+  var body = null;
+  if (x) {
+    var S = SUPPORT[x.id], mates = batchMates(x), use = TOOL_USE[x.id];
+    var avg = function (f) { return mates.reduce(function (a, y) { return a + f(y); }, 0) / mates.length; };
+    var pairs = [['Calls', function (y) { return y.n[0]; }], ['Resumes sent', function (y) { return y.n[1]; }], ['Interviews', function (y) { return y.n[2]; }], ['OJT score', function (y) { return y.ojt; }, '%']];
+    var mine = Math.round(x.n[0] / x.n[1]), theirs = Math.round(avg(function (y) { return y.n[0]; }) / avg(function (y) { return y.n[1]; }));
+    var first = x.name.split(' ')[0];
+    body = h('div', { class: 'sp-in', id: 'sp-in', role: 'region', 'aria-label': 'Support check for ' + x.name }, [
+      h('div', { class: 'dd-top' }, [h('span', { class: 'avatar', 'aria-hidden': 'true', text: x.name.split(' ').map(function (w) { return w[0]; }).join('') }),
+        h('div', {}, [h('b', { class: 'dn', text: x.name }), h('small', { text: S.why })]),
+        h('button', { type: 'button', id: 'sp-close', class: 'dd-x', 'aria-label': 'Close support check', text: '✕', onclick: close })]),
+      h('div', { class: 'sp-cols' }, [
+        h('section', {}, [h('h4', { text: '1. Tools they use' }), h('ul', { class: 'sp-tools' }, TOOLS.map(function (t, i) {
+          var daily = mates.filter(function (y) { return TOOL_USE[y.id] && TOOL_USE[y.id][i] === 2; }).length;
+          return h('li', { class: 'u' + use[i] }, [h('span', {}, [h('b', { text: t }), h('small', { text: daily + ' of ' + mates.length + ' in the batch use it daily' })]),
+            h('em', { text: ['✕ Not used', '! Sometimes', '✓ Every day'][use[i]] })]);
+        }))]),
+        h('section', {}, [h('h4', { text: '2. What is going wrong' }), h('ul', { class: 'sp-issues' }, S.issues.map(function (t) { return h('li', { text: t }); }))]),
+        h('section', {}, [h('h4', { text: '3. Compared with the ' + batchName(x) }),
+          h('p', { class: 'sp-key' }, [h('span', { text: first }), h('span', { class: 'b', text: mates.length === 1 ? mates[0].name : 'Average of ' + mates.length + ' others' })]),
+          h('div', { class: 'sp-cmp' }, pairs.map(function (P) {
+            var a = P[1](x), b = Math.round(avg(P[1])), m = Math.max(a, b, 1), u = P[2] || '';
+            return h('div', { role: 'img', 'aria-label': P[0] + ': ' + first + ' ' + a + u + ', batch ' + b + u }, [h('span', { text: P[0] }), h('div', {}, [
+              h('i', { style: 'width:' + Math.max(2, Math.round(a / m * 100)) + '%' }), h('i', { class: 'b', style: 'width:' + Math.max(2, Math.round(b / m * 100)) + '%' })]),
+              h('b', {}, [a + u, h('small', { text: b + u })])]);
+          })),
+          mine > theirs ? h('p', { class: 'sp-note', text: first + ' makes ' + mine + ' calls for each resume sent. The batch makes ' + theirs + '.' }) : null])
+      ]),
+      h('h4', { text: '4. Support plan' }),
+      h('ol', { class: 'sp-plan' }, S.plan.map(function (q) { return h('li', {}, [h('b', { text: q[0] }), h('span', { text: q[1] })]); }))
+    ]);
+  }
+  return h('section', { class: 'card sp hue-amber', 'aria-label': 'Needs support' }, [
+    h('div', { class: 'sp-head' }, [h('h3', { text: 'Needs support' }), h('span', { text: 'Click a name to see tools, issues and batch comparison' })]),
+    h('div', { class: 'sp-names' }, ids.map(function (id) {
+      var y = TEAM.filter(function (t) { return t.id === id; })[0], on = x === y;
+      return h('button', { type: 'button', id: 'sp-' + id, class: on ? 'on' : '', 'aria-expanded': String(on), onclick: function () { state.tbSupport = on ? null : id; render(); } }, [
+        h('b', { text: y.name }), h('small', { text: SUPPORT[id].why })]);
+    })), body]);
+}
+var STAGES = [
+  { id: 'theory', label: 'Theory training', sub: 'First ' + THEORY_DAYS + ' days', hue: 'violet' },
+  { id: 'ojt',    label: 'On-the-job training', sub: 'Next ' + OJT_DAYS + ' days', hue: 'amber' },
+  { id: 'client', label: 'Working for a client', sub: 'Bringing in revenue', hue: 'green' },
+  { id: 'bench',  label: 'On the bench', sub: 'Waiting for client work', hue: 'orange' }
+];
+var WORK = ['Calls', 'Resumes sent', 'Interviews', 'Placed', 'Paid'];
+function dollars(n) { return '$' + String(n).replace(/\B(?=(\d{3})+$)/g, ','); }
+function daysSince(iso) { return Math.max(1, Math.round((d(TODAY) - d(iso)) / 864e5) + 1); }
+function teamStatus(x) {
+  if (x.stage === 'theory') return ['violet', 'Theory, day ' + daysSince(x.joined)];
+  if (x.stage === 'ojt')    return ['amber', 'OJT, day ' + (daysSince(x.joined) - THEORY_DAYS)];
+  if (x.stage === 'client') return ['green', x.client];
+  return [REASONS[x.reason].hue, 'Bench'];
+}
+function teamCard(x) {
+  var open = !!state.exPeople[x.id], st = teamStatus(x), why = x.reason && REASONS[x.reason], duties = !!state.tbDuties[x.id];
+  function step(label, score, on, now) {
+    return h('li', { class: on ? 'done' : now ? 'now' : '' }, [h('i', { 'aria-hidden': 'true', text: on ? '✓' : '' }), h('b', { text: label }), h('small', { text: score })]);
+  }
+  var past = x.stage === 'client' || x.stage === 'bench';
+  return h('li', { class: open ? 'open' : '' }, [
+    h('button', { type: 'button', id: 'who-' + x.id, 'aria-expanded': String(open), onclick: function () { state.exPeople[x.id] = !open; render(); } }, [
+      h('span', { class: 'avatar', 'aria-hidden': 'true', text: x.name.split(' ').map(function (w) { return w[0]; }).slice(0, 2).join('') }),
+      h('span', { class: 'nm' }, [h('b', { text: x.name }), h('small', { text: why ? why.label : x.role })]),
+      h('span', { class: 'pill hue-' + st[0], text: st[1] })
+    ]),
+    open ? h('div', { class: 'tb-in' }, [
+      why ? h('div', { class: 'tb-why hue-' + why.hue }, [
+        h('b', { text: why.label }), h('span', { text: why.note + '. On the bench for ' + plural(daysSince(x.since), 'day') + '.' }),
+        h('p', {}, [h('strong', { text: 'Next: ' }), x.next])
+      ]) : null,
+      h('ol', { class: 'tb-steps', 'aria-label': 'Journey' }, [
+        step('Theory', x.theory + '%' + (x.stage === 'theory' ? ' so far' : ''), x.stage !== 'theory', x.stage === 'theory'),
+        step('OJT', x.ojt ? x.ojt + '%' + (x.stage === 'ojt' ? ' so far' : '') : 'Not started', past, x.stage === 'ojt'),
+        step(x.client || 'Client', x.stage === 'client' ? 'Working now' : x.stage === 'bench' ? 'Last client' : 'Not started', x.stage === 'client', false)
+      ]),
+      x.n ? h('div', { class: 'tb-work' }, [h('h4', {}, ['Last 30 days', h('small', { text: 'Result / target' })])].concat(WORK.map(function (w, i) {
+        var t = [TARGET.calls, TARGET.resumes, TARGET.interviews][i];
+        if (x.stage === 'ojt') t = null;                      // no targets while still learning
+        return h('div', { class: 'ln' + (t ? (x.n[i] >= t ? ' hit' : ' low') : '') }, [
+          h('span', { text: w }),
+          h('span', { class: 'bed', 'aria-hidden': 'true' }, [t ? h('i', { style: 'width:' + Math.min(100, Math.round(x.n[i] / t * 100)) + '%' }) : null]),
+          h('b', { text: x.n[i] + (t ? ' / ' + t : '') })
+        ]);
+      })).concat([x.n[3] > x.n[4] ? h('p', { class: 'wait', text: plural(x.n[3] - x.n[4], 'payment') + ' still to come from ' + x.client }) : null,
+        x.money ? h('p', { class: 'cash', text: dollars(x.money) + ' paid by ' + x.client }) : null])) : null,
+      SUPPORT[x.id] ? h('button', { type: 'button', id: 'sup-' + x.id, class: 'chip-btn', text: 'See support check', onclick: function () {
+        state.tbSupport = x.id; render(); document.getElementById('sp-in').scrollIntoView({ block: 'nearest' }); document.getElementById('sp-close').focus({ preventScroll: true }); } }) : null,
+      h('button', { type: 'button', id: 'duty-' + x.id, class: 'chip-btn', 'aria-expanded': String(duties), text: duties ? 'Hide responsibilities' : 'Role and responsibilities',
+        onclick: function () { state.tbDuties[x.id] = !duties; render(); } }),
+      duties ? h('div', { class: 'tb-duty' }, [h('b', { text: x.role }), h('ul', {}, DUTIES[x.role].map(function (t) { return h('li', { text: t }); }))]) : null
+    ]) : null
+  ]);
+}
+function renderTeam(view) {
+  function pick(stage, reason) { state.tbStage = stage; state.tbReason = reason || ''; state.exPeople = {}; state.all.tb = false; render(); }
+  view.appendChild(h('div', { class: 'tb-head' }, [h('h2', { text: 'Who is learning, working and waiting' }), h('span', { class: 'tag', text: 'Sample data' })]));
+  view.appendChild(h('div', { class: 'tb-stages', role: 'group', 'aria-label': 'Show people by stage' }, STAGES.map(function (s) {
+    var on = state.tbStage === s.id;
+    return h('button', { type: 'button', id: 'tb-' + s.id, class: 'tb-stage hue-' + s.hue + (on ? ' on' : ''), 'aria-pressed': String(on), onclick: function () { pick(on ? '' : s.id); } }, [
+      h('b', { text: String(TEAM.filter(function (x) { return x.stage === s.id; }).length) }), h('span', { text: s.label }), h('small', { text: s.sub })]);
+  })));
+
+  var sum = WORK.map(function (w, i) { return TEAM.reduce(function (a, x) { return a + (x.n ? x.n[i] : 0); }, 0); });
+  var money = TEAM.reduce(function (a, x) { return a + (x.money || 0); }, 0);
+  var bench = TEAM.filter(function (x) { return x.stage === 'bench'; });
+  view.appendChild(h('div', { class: 'tb-two' }, [
+    h('section', { class: 'card tb-box' }, [
+      h('div', { class: 'tb-t' }, [h('h3', { text: 'From call to payment' }), h('span', { text: 'Last 30 days' })]),
+      h('ol', { class: 'tb-flow' }, WORK.map(function (w, i) {
+        return h('li', { class: 'hue-' + ['sky', 'blue', 'violet', 'teal', 'green'][i] }, [h('b', { text: String(sum[i]).replace(/\B(?=(\d{3})+$)/g, ',') }), h('span', { text: w })]);
+      })),
+      h('p', { class: 'tb-money' }, [h('b', { text: dollars(money) }), ' paid by clients', sum[3] > sum[4] ? h('span', { text: plural(sum[3] - sum[4], 'payment') + ' still to come' }) : null])
+    ]),
+    h('section', { class: 'card tb-box' }, [
+      h('div', { class: 'tb-t' }, [h('h3', { text: 'Why people are on the bench' })]),
+      h('ul', { class: 'tb-reasons' }, Object.keys(REASONS).map(function (k) {
+        var R = REASONS[k], n = bench.filter(function (x) { return x.reason === k; }).length, on = state.tbReason === k;
+        return h('li', {}, [h('button', { type: 'button', id: 'tb-r-' + k, class: 'hue-' + R.hue + (on ? ' on' : ''), 'aria-pressed': String(on), onclick: function () { pick(on ? '' : 'bench', on ? '' : k); } }, [
+          h('i', { text: String(n) }), h('span', {}, [h('b', { text: R.label }), h('small', { text: R.act })])])]);
+      }))
+    ])
+  ]));
+
+  view.appendChild(supportPanel());
+
+  var q = state.tbQuery.trim().toLowerCase(), order = ['bench', 'client', 'ojt', 'theory'];
+  var list = TEAM.filter(function (x) {
+    return (!state.tbStage || x.stage === state.tbStage) && (!state.tbReason || x.reason === state.tbReason) &&
+      (!q || [x.name, x.role, x.client].join(' ').toLowerCase().indexOf(q) !== -1);
+  }).sort(function (a, b) { return order.indexOf(a.stage) - order.indexOf(b.stage) || a.name.localeCompare(b.name); });
+  var stage = STAGES.filter(function (s) { return s.id === state.tbStage; })[0];
+  var n = peopleCols(), limit = n === 1 ? 6 : n * 3, rows = shortList('tb', list, limit), cols = [], at = 0;
+  for (var c = 0; c < n; c++) { var size = Math.ceil((rows.length - at) / (n - c)); if (size > 0) cols.push(rows.slice(at, at + size)); at += size; }
+  view.appendChild(h('section', { class: 'card ex tb hue-' + (stage ? stage.hue : 'blue'), 'aria-label': 'People' }, [
+    h('div', { class: 'ex-top' }, [h('h3', { text: state.tbReason ? REASONS[state.tbReason].label : stage ? stage.label : 'Everyone' }),
+      state.tbStage ? h('button', { type: 'button', id: 'tb-all', class: 'chip-btn', text: 'Show everyone', onclick: function () { pick(''); } }) : null,
+      searchBox('tb-search', 'tbQuery', 'Search a person, role or client', function () { state.all.tb = false; })]),
+    list.length ? h('div', { class: 'cal-card ex-people' }, [
+      h('div', { class: 'ex-cols', style: 'grid-template-columns:repeat(' + n + ',minmax(0,1fr))' }, cols.map(function (col) { return h('ul', { class: 'who' }, col.map(teamCard)); })),
+      moreButton('tb', list.length, limit, 'people')
+    ]) : h('div', { class: 'empty', text: 'Nobody matches that search.' })
+  ]));
+}
+
 function syncHash() {
   if (muteHash) return;
   var parts = ['#', state.page];
@@ -2356,11 +2673,11 @@ function readHash() {
   }
   var p = raw.split('/').filter(Boolean);
   var page = p[0];
-  if (['cohorts', 'analytics', 'sessions', 'manager', 'fast-track'].indexOf(page) === -1) return false;
+  if (['cohorts', 'analytics', 'sessions', 'manager', 'fast-track', 'team'].indexOf(page) === -1) return false;
   state.page = page;
   state.cohort = null; state.sessionId = null;
   state.plan = page === 'manager' && p[1] ? decodeURIComponent(p[1]) : null; state.planStep = null; state.planNote = '';
-  if (page === 'cohorts' && !p[2]) state.layout = p[1] === 'list' ? 'list' : 'calendar';
+  if (page === 'cohorts' && !p[2]) state.layout = p[1] === 'list' || p[1] === 'calendar' ? p[1] : 'batches';
   if (page === 'cohorts' && p[2]) {
     state.cohortKind = p[1] === 'offcycle' ? 'offcycle' : 'main';
     state.cohort = p[2];
@@ -2386,13 +2703,14 @@ function render() {
   var view = document.getElementById('view');
   clear(view);
 
-  var titles = { cohorts: 'Cohorts', analytics: 'Analytics', sessions: 'Mandatory Sessions', manager: 'First 90 Days', 'fast-track': 'Fast-Track Programme' };
+  var titles = { cohorts: 'Cohorts', analytics: 'Analytics', sessions: 'Mandatory Sessions', manager: 'First 90 Days', 'fast-track': 'Fast-Track Programme', team: 'Team and Bench' };
   var crumbs = {
     cohorts: 'Who is joining, and what needs attention',
     analytics: 'Trends across the whole hiring population',
     sessions: 'Scheduled sessions, audiences and attendance',
     manager: 'Goals and check-ins for hiring managers',
-    'fast-track': 'A separate fast-track programme'
+    'fast-track': 'A separate fast-track programme',
+    team: 'For recruitment companies: training, client work and bench'
   };
 
   if (state.query.trim()) {
@@ -2411,6 +2729,7 @@ function render() {
   else if (state.page === 'sessions')  renderSessions(view);
   else if (state.page === 'manager') renderFirst90(view);
   else if (state.page === 'fast-track') renderFastTrack(view);
+  else if (state.page === 'team') renderTeam(view);
 
   restoreFocus(focusId, caret);
 }
@@ -2488,6 +2807,12 @@ function initThemeButton() {
   name();
 }
 function init() {
+  var fit = peopleCols(), narrow = window.innerWidth > 640;
+  window.addEventListener('resize', function () {
+    var mid = window.innerWidth > 640;
+    if (mid !== narrow) { narrow = mid; if (state.page === 'cohorts' && !state.query) render(); }
+    if (peopleCols() !== fit) { fit = peopleCols(); if ((state.page === 'analytics' || state.page === 'team') && !state.query) render(); }
+  });
   applyTheme(DATA.theme);
   initThemeButton();
   initDrawer();
