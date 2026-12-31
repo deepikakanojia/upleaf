@@ -8,7 +8,7 @@ Skill Up. Grow Fast. Static site: plain HTML, CSS and JavaScript, no build step.
 | Corporate services | `corporate-services/index.html` |
 | Free tools (adults / children) | `free-tools/index.html` |
 | Irreplaceable: AI upskilling game | `ai-upskilling-game/index.html` |
-| Formula Inventors Lab (free maths, ages 8–14) | `formula-inventors-lab/index.html` |
+| Formula Inventors Lab (free maths, ages 8–16) | `formula-inventors-lab/index.html` |
 | Fraction Explorers (free maths, ages 8–12) | `fraction-explorers/index.html` |
 | Maths Mastery demo lesson (paid course) | `maths-mastery-demo/index.html` |
 | Leadership Lab (overview of both parts) | `leadership-lab/index.html` |

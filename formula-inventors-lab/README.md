@@ -20,7 +20,7 @@ write new questions in the same format, and copy the HTML page, changing the two
 `quadrilaterals.html` (parallelogram, trapezium, rhombus), `sectors.html` (sectors, arcs, quarter circles) and `solids.html` (prisms, cylinders, pyramids). They appear on the home page automatically through `MODS` in `scripts/common.js`.
 
 ## Audience and navigation
-The site is written for ages 8 to 14 (no age bands). Every page has a pagination bar (previous / numbered / next) driven by `ORDER` in `scripts/common.js`, and multi-section pages also have previous / next section buttons.
+The site is written for ages 8 to 16 (no age bands). Every page has a pagination bar (previous / numbered / next) driven by `ORDER` in `scripts/common.js`, and multi-section pages also have previous / next section buttons.
 
 ## Starter lab (optional)
 No topic is ever locked. `shape-scientist-lab.html` is one more lab a child can choose: 7 main missions (about 15 minutes) and 5 bonus ones.

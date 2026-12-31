@@ -1,4 +1,4 @@
-/* Formula Inventors Lab: shared progress, pagination and helpers (no backend needed). Audience: ages 8-14. */
+/* Formula Inventors Lab: shared progress, pagination and helpers (no backend needed). Audience: ages 8-16. */
 (function () {
   var KEY = 'fil.v1';
   /* To add a topic: add one entry to MODS (and to ORDER), then create the matching .html file. */
